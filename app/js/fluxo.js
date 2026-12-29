@@ -1,0 +1,925 @@
+/* Trilha · fluxo.js
+ * Modo CD: a interface alternativa para ouvir, em tela cheia, por cima da Clássica (que continua igual). São dois lugares:
+ *   - Coleção (encarte.js), com um CD em destaque, os encartes e a janela Procurar. Embaixo, o mini player;
+ *   - Tocando, com o disco (cd.js), que se arrasta para trocar de faixa, o título, a letra, a barra e os controles.
+ * No alto há sempre uma fileira só: onde se está, à esquerda (ou a seta de voltar, dentro de alguma coisa), e procurar e
+ * o ⋯ à direita. O ⋯ é o do que está na tela (F.menu): o CD em destaque, a música que toca ou a lista "A seguir" (rio.js).
+ *   - o fundo usa as cores da capa, sem deslocamento ou pulsação durante a música;
+ *   - a barra segmentada mostra o progresso: clique ou arraste nela para ir a qualquer ponto;
+ *   - o título entra palavra por palavra, e a letra acompanha a música (verso.js), sempre embaixo do disco e do
+ *     título. O tamanho do disco só depende da janela, nunca da letra;
+ *   - sem ninguém mexer, os controles saem de cena e fica só a música.
+ * A escolha fica em Ajustes, "Interface ao abrir" (UI.settings.layout: 'classica' ou 'fluxo'), e vale ao abrir o app.
+ * Esc e Voltar fecham uma camada por vez. Navegar abre as telas compartilhadas em ui.js.
+ *
+ * As contas de tempo, cor e título não dependem do DOM e têm teste no Node
+ * (tests/fluxo.test.mjs); a tela só é montada no navegador, com o #fx do index.html.
+ */
+(() => {
+  const V = window.V;
+  const { u } = V;
+
+  /* ---------- contas (sem DOM) ---------- */
+  // A posição é contínua, mesmo entre dois segmentos. Enquanto o áudio abre pode ainda não haver duração.
+  const progress = (time, duration) => duration > 0 && Number.isFinite(duration) && Number.isFinite(time) ? u.clamp(time / duration, 0, 1) : 0;
+  // As três cores do campo de fundo: a da capa ([r, g, b]) e duas vizinhas no círculo das cores.
+  // Capa cinza dá um campo cinza; sem cor de capa, o tom sai do nome (o mesmo do desenho de capa vazia).
+  function fieldColors(rgb, name) {
+    let h;
+    let s;
+    let l;
+    if (rgb) [h, s, l] = u.rgbToHsl(...rgb);
+    else [h, s, l] = [u.hueOf(name || ''), 0.5, 0.55];
+    s = s < 0.12 ? 0.06 : u.clamp(s, 0.42, 0.8);
+    l = u.clamp(l, 0.42, 0.6);
+    const hsl = (hh, dl) => `hsl(${Math.round((((hh % 360) + 360) % 360))} ${Math.round(s * 100)}% ${Math.round((l + dl) * 100)}%)`;
+    return [hsl(h, 0), hsl(h + 36, 0.05), hsl(h - 32, -0.04)];
+  }
+  // Tamanho do título pelo número de letras: curto (s), médio (m) ou longo (l).
+  const titleSize = (s) => (s.length <= 16 ? 's' : s.length <= 34 ? 'm' : 'l');
+  const F = { on: false, progress, fieldColors, titleSize };
+  V.fluxo = F;
+  if (typeof document === 'undefined' || !document.getElementById('fx')) return;
+
+  /* ---------- tela ---------- */
+  const { $, esc } = u;
+  const L = V.lib;
+  const P = V.player;
+  const UI = V.ui;
+  const W = V.verso;
+  const X = V.passagens;
+  const R = V.ruidos;
+  const fx = $('#fx');
+  const deck = $('#fx-deck');
+  const seek = $('#fx-seek');
+  // Só para medir os títulos, sem desenhar na tela.
+  const g = document.createElement('canvas').getContext('2d');
+  const tip = $('#fx-tip');
+  const ctl = $('.fx-ctl', fx);
+  const cards = $('#fx-cards');
+  const back = $('#fx-back');
+  const none = $('#fx-none');
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)');
+  const visual = $('#fx-visual');
+  const books = $('#fx-books');
+  const disc = $('.fx-cd');
+  const cd = V.cd(disc);
+  const clock = $('.cd-clock');
+  const visor = $('#fx-visor');
+  const current = () => (P.current && L.tracks.get(P.current)) || null;
+  const seen = () => F.on && !UI.cdPage && !document.hidden;
+  const folio = () => fx.classList.contains('folio'); // a Coleção está à vista
+  const mini = () => F.open || folio(); // a música que toca está no mini player
+
+  function showVisual() {
+    const shelf = UI.settings.visual === 'encarte';
+    books.setAttribute('aria-pressed', String(shelf));
+    visual.setAttribute('aria-pressed', String(!shelf));
+    kick();
+  }
+  F.visual = (style) => {
+    if (style === UI.settings.visual && !whole && !F.open) return;
+    if (style === 'encarte') F.skip();
+    if (seating && style === 'encarte') X.stop(); // o disco que sai não pode passar por cima da Coleção
+    F.encarte?.clearReturn();
+    if (whole) setWhole(false);
+    if (F.open) F.rio.rise(false);
+    UI.settings.visual = style;
+    UI.saveSettings();
+    showVisual();
+    paintLyr();
+    stir();
+  };
+  visual.addEventListener('click', () => (UI.settings.visual === 'tocando' ? F.visual('tocando') : F.encarte.enter()));
+  books.addEventListener('click', () => F.encarte.leave());
+
+  // A largura de um nome numa linha, em em (com 2% de folga): o CSS (--one) tira dela o corpo com que ele cabe. A do
+  // título é medida de novo quando uma fonte termina de carregar.
+  F.wide = (el, s) => {
+    g.font = `800 100px ${getComputedStyle(fx).fontFamily}`;
+    el.style.setProperty('--w', Math.max(1, (g.measureText(s).width / 100 - 0.035 * s.length) * 1.02).toFixed(2));
+  };
+  const wide = () => F.wide($('#fx-title'), $('#fx-title').dataset.text || '');
+  document.fonts.addEventListener('loadingdone', wide);
+
+  let opener = null; // quem tinha o foco antes de abrir
+  let painted; // id da música desenhada no palco (undefined: nada desenhado ainda)
+  let artHTML = '';
+  let fresh = 0; // o nome acabou de mudar
+  /* ---------- palco: capa, título, artistas, cores ---------- */
+  function paint({ opening = false } = {}) {
+    const t = current();
+    const id = t ? t.id : null;
+    const was = painted;
+    const changed = id !== was;
+    painted = id;
+    const c = P.ctx;
+    const art = t ? UI.cover(L.coverOf(t), { full: true, hue: u.hueOf(t.album), alt: t.album ? `Capa de ${t.album}` : '', fb: t.cover }) : UI.cover(null);
+    if (art !== artHTML) {
+      artHTML = art;
+      $('#fx-art').outerHTML = art.replace('class="cover', 'id="fx-art" class="cover').replace('loading="lazy" decoding="async"', 'decoding="sync"');
+    }
+    // Em Tocando, o disco de outro CD entra no lugar do que sai. Fora dela, só muda a impressão.
+    if (!opening && changed && was && t && seen() && !mini() && !whole && !cd.same(t) && X.begin()) exchange(t);
+    else cd.label(t);
+    deck.classList.toggle('loaded', !!t);
+    number();
+    const title = t ? t.title : L.tracks.size ? 'Nada tocando' : 'Sua biblioteca está vazia';
+    const h = $('#fx-title');
+    if (h.dataset.text !== title) {
+      h.dataset.text = title;
+      h.dataset.len = titleSize(title);
+      wide();
+      // Cada palavra entra um pouco depois da anterior (CSS: .fx-title.new .w). Só quando a música é outra: de volta a
+      // Tocando com a mesma, o nome já está lá.
+      h.classList.add('new');
+      clearTimeout(fresh);
+      fresh = setTimeout(() => h.classList.remove('new'), 1700);
+      h.innerHTML = title.split(/\s+/).filter(Boolean).map((w, i) => `<span class="w" style="--i:${Math.min(i, 12)}">${esc(w)}</span>`).join(' ');
+    }
+    const sub = $('#fx-sub');
+    if (t) {
+      const albumId = L.albumOf.get(t.id);
+      // Com o disco girando, a capa só aparece aqui, ao lado do nome que abre o encarte dela.
+      const stamp = `<span class="fx-stamp" aria-hidden="true">${UI.cover(L.coverOf(t), { hue: u.hueOf(t.album), fb: t.cover })}</span>`;
+      const al = t.album && albumId ? ` <span aria-hidden="true">·</span> <a data-go="album" data-id="${esc(albumId)}" tabindex="0" role="link">${stamp}${esc(t.album)}</a>` : '';
+      sub.innerHTML = UI.artistLinks(t, 0) + al;
+    } else sub.textContent = '';
+    $('#fx-by').textContent = t ? L.artistName(t) : '';
+    // "A seguir" diz de onde a lista vem, e leva até lá.
+    const src = t && c && c.src;
+    const page = src && { album: 'album', playlist: 'playlist', artist: 'artista', liked: 'curtidas', mix: 'mix' }[src.type];
+    const link = page && UI.resolve(src.type + ':' + src.id); // a playlist pode já não existir
+    const name = src && src.name ? esc(src.name) : '';
+    $('#fx-from').innerHTML = !name ? '' : 'de ' + (link ? `<a data-go="${page}" data-id="${esc(src.id)}" tabindex="0" role="link">${name}</a>` : `<b>${name}</b>`);
+    const [c1, c2, c3] = fieldColors(t ? L.coverColor(L.coverOf(t)) : [242, 85, 90], t ? t.album : '');
+    fx.style.setProperty('--c1', c1);
+    fx.style.setProperty('--c2', c2);
+    fx.style.setProperty('--c3', c3);
+    for (const s of ['#fx-like', '#fx-add']) $(s).disabled = !t;
+    fx.classList.toggle('quiet', !t);
+    seek.setAttribute('aria-disabled', String(!t));
+    lastSrc = c?.src;
+    lastPos = c?.pos;
+    if (changed) {
+      dragging = false;
+      tip.hidden = true;
+      prime();
+    }
+    kick();
+  }
+
+  // O visor do aparelho usa a numeração do encarte, mesmo ao ouvir em ordem aleatória.
+  function number() {
+    const badge = $('#fx-track-number');
+    const c = P.ctx;
+    const i = c?.order[c.pos];
+    const ordered = !P.fromQueue && ['album', 'playlist', 'liked', 'mix'].includes(c?.src?.type) && c.ids[i] === P.current;
+    const album = L.albums.get(L.albumOf.get(P.current));
+    const tracks = ordered ? c.ids : album && !album.loose ? album.tracks : [];
+    const pos = ordered ? i : tracks.indexOf(P.current);
+    badge.hidden = pos < 0;
+    if (!badge.hidden) badge.textContent = 'Faixa ' + two(pos + 1) + ' / ' + two(tracks.length);
+    face();
+    return badge.hidden ? [] : tracks;
+  }
+  const two = (n) => String(n).padStart(2, '0');
+
+  /* ---------- o visor ---------- */
+  // O tempo que passou ou, com um toque, o que falta, como a tecla TIME de um aparelho. A escolha fica guardada.
+  const left = () => !!UI.settings.left;
+  function face() {
+    const name = left() ? 'Mostrar o tempo que passou' : 'Mostrar o tempo que falta';
+    visor.title = name;
+    const badge = $('#fx-track-number');
+    visor.setAttribute('aria-label', (badge.hidden ? '' : badge.textContent + ' ') + clock.textContent + '. ' + name);
+  }
+  visor.addEventListener('click', () => {
+    UI.settings.left = !left();
+    UI.saveSettings();
+    face();
+    hush();
+    lastSec = -1;
+    kick();
+  });
+  // Um disco novo na bandeja: o visor diz LENDO, depois quantas faixas e minutos ele tem, e volta à faixa. O que ele diz fica
+  // por cima do resto, sem mudar a largura.
+  let saying = 0;
+  function say(text) {
+    clearTimeout(saying);
+    $('#fx-say').textContent = text;
+    visor.classList.toggle('saying', !!text);
+  }
+  const hush = () => say('');
+  function count() {
+    const tracks = number();
+    const sum = tracks.reduce((n, id) => n + (L.tracks.get(id)?.duration || 0), 0);
+    say(tracks.length < 2 ? '' : two(tracks.length) + ' faixas' + (sum ? ' ' + u.fmtTime(sum) : ''));
+  }
+  function total() {
+    count();
+    saying = setTimeout(hush, 1100);
+  }
+
+  /* ---------- o fim do CD ---------- */
+  // Em Tocando, o fim de um CD inteiro se vê no aparelho: o disco freia, o visor diz o que ele tem, e tocar de novo fica no lugar
+  // do verso. A última faixa continua na tela (P.over, em player.js). Nos outros lugares, quem diz é o aviso (ui.js).
+  P.ending = (src) => F.on && !UI.cdPage && !mini() && !whole && ['album', 'playlist', 'liked', 'mix'].includes(src?.type);
+  let ended = false;
+  function finish() {
+    if (ended === P.over) return;
+    ended = P.over;
+    hush();
+    if (ended) {
+      saying = setTimeout(count, 760); // o tempo de ele parar
+      R.play('freia');
+      R.play('laser', .62, 4);
+    }
+    $('#fx-live').textContent = ended ? 'O CD terminou.' : '';
+    paintLyr();
+  }
+
+  /* ---------- a troca do disco ---------- */
+  // O que tocava sai por um lado e o outro entra pelo outro, quando a impressão dele está pronta: quem olha nunca vê um disco
+  // sem nada impresso. Entre duas músicas do mesmo CD, ele continua na bandeja.
+  let seating = false; // ainda entrando: só gira depois de assentar
+  let reading = false; // a música espera o aparelho ler o disco (P.waiting): ele já gira, e o visor diz o que achou
+  F.READ = 620; // ms: LENDO e, depois, as faixas e os minutos
+  // O disco que a pessoa tirou da caixa (encarte.js) está a caminho da bandeja, ou assentou nela.
+  F.seat = (on) => {
+    seating = on;
+    if (P.waiting) {
+      reading = true;
+      say(on ? ' ' : 'Lendo'); // apagado, até haver o que ler
+      if (!on) {
+        saying = setTimeout(total, F.READ);
+        // O motor e a lente somem antes da primeira nota. Se a cena atrasou, soa o que ainda couber.
+        const left = (P.waiting - performance.now()) / 1000 - .2;
+        if (left > .3) {
+          R.play('giro', 0, Math.min(1, left));
+          R.play('laser', .12);
+        }
+        if (left > .54) R.play('laser', .42, 3);
+      }
+    }
+    kick();
+  };
+  // Sem esperar mais. Um toque em qualquer lugar pula a leitura, e sair de Tocando também. Um botão faz o que ele faz, e a
+  // música entra junto.
+  // Sair com o CD no fim é tirar o fim da tela.
+  F.skip = () => (P.waiting ? P.play() : P.rewind());
+  document.addEventListener('click', (e) => {
+    if (!P.waiting) return;
+    const own = e.detail < 2 && e.target.closest('button, a, input, [role="link"]');
+    if (own && !own.matches('#fx-play, #fx-visor')) return void setTimeout(F.skip);
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.detail > 1) return; // o segundo de um toque duplo em Ouvir não pula nada
+    X.stop();
+    P.play();
+  }, true);
+  let lastSrc = null; // de onde vinha a música de antes, e em que ponto da lista: diz o lado por que o disco entra
+  let lastPos = 0;
+  // A impressão do próximo disco já vai ficando pronta.
+  const prime = u.debounce(() => {
+    const next = L.tracks.get(P.peek(1));
+    if (next && seen() && !mini() && !reduce.matches && !cd.same(next)) V.rotulo.render(V.rotulo.playing(next)).catch(() => {});
+  }, 2500);
+  function exchange(t) {
+    const c = P.ctx;
+    const dir = slide?.dir || (c && c.src === lastSrc && c.pos < lastPos ? -1 : 1);
+    const dx = slide ? new DOMMatrix(getComputedStyle(disc).transform).e : 0;
+    const byHand = slide?.touch;
+    const far = Math.min(innerWidth * .96, deck.clientWidth * 1.5);
+    const old = X.prop(X.disc(), deck);
+    X.move(old, [{ transform: `translateX(${dx}px)`, opacity: 1 }, { opacity: 1, offset: .6 }, { transform: `translateX(${-dir * far}px)`, opacity: 0 }], 340, { curve: dx ? [.2, .6, .5, 1] : [.5, .05, .8, .6] });
+    const away = { transform: `translateX(${dir * far}px)`, opacity: 0 };
+    const wait = X.move(disc, [away, away], 900);
+    const at = performance.now();
+    const ready = cd.label(t);
+    seating = true;
+    reading = false;
+    say('Lendo');
+    X.after(() => {
+      seating = false;
+      hush();
+      kick();
+    });
+    let done = false;
+    const enter = () => {
+      if (done || wait.playState === 'idle') return;
+      done = true;
+      X.move(disc, [away, { opacity: 1, offset: .35 }, { transform: 'none', opacity: 1 }], 440, { curve: [.2, .8, .25, 1] });
+      wait.cancel();
+      X.end(() => {
+        total();
+        if (byHand) X.tap(20);
+      });
+    };
+    // Uma impressão que demora (a foto do disco ainda está abrindo) não segura a troca por mais de meio segundo.
+    void Promise.race([ready, u.sleep(600)]).then(() => u.sleep(Math.max(0, (dx ? 40 : 170) - (performance.now() - at)))).then(enter);
+  }
+  for (const ev of ['queue', 'mode']) V.on(ev, () => F.on && (number(), prime()));
+
+  /* ---------- arrastar só o CD, sem deslocar o visor ---------- */
+  let slide = null;
+  function slideTo(dx) {
+    const s = slide;
+    const dir = dx < 0 ? 1 : -1;
+    if (dir !== s.dir) {
+      s.dir = dir;
+      const next = P.peek(dir);
+      s.canMove = !!next;
+      s.other = !!next && !cd.same(L.tracks.get(next));
+    }
+    // No limite da fila, o disco oferece resistência. Se o próximo é outro disco, este sai com o dedo; se é uma faixa do mesmo
+    // CD, ele só cede um pouco e volta.
+    s.dx = s.canMove ? dx : dx * .25;
+    if (!reduce.matches) disc.style.transform = 'translateX(' + (s.other ? dx : s.w * .16 * Math.tanh(s.dx / s.w * 2)) + 'px)';
+  }
+  deck.addEventListener('pointerdown', (e) => {
+    if ((slide && slide.on) || mini() || e.button !== 0 || !e.isPrimary || e.target.closest('.cd-display')) return;
+    slide = { pid: e.pointerId, x: e.clientX, y: e.clientY, w: deck.clientWidth, on: false, dx: 0, dir: 0, hist: [], calm: wasIdle, touch: e.pointerType !== 'mouse' };
+  });
+  deck.addEventListener('pointermove', (e) => {
+    const s = slide;
+    if (!s || e.pointerId !== s.pid) return;
+    const dx = e.clientX - s.x;
+    const dy = e.clientY - s.y;
+    if (!s.on) {
+      if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) return void (slide = null);
+      if (Math.abs(dx) < 8 || !P.current) return;
+      s.on = true;
+      try {
+        deck.setPointerCapture(e.pointerId);
+      } catch {}
+    }
+    s.hist.push([e.timeStamp, dx]);
+    if (s.hist.length > 5) s.hist.shift();
+    slideTo(dx);
+  });
+  function slideEnd(e, ok) {
+    const s = slide;
+    if (!s || e.pointerId !== s.pid) return;
+    if (!s.on) {
+      slide = null;
+      if (ok && !s.calm && !P.waiting) rest(true);
+      return;
+    }
+    const [t0, d0] = s.hist[0];
+    const [t1, d1] = s.hist[s.hist.length - 1];
+    const speed = t1 > t0 && e.timeStamp - t1 < 90 ? (d1 - d0) / (t1 - t0) : 0; // px por ms, no fim do gesto
+    const enough = Math.abs(s.dx) > s.w * 0.28 || (Math.abs(speed) > 0.45 && Math.abs(s.dx) > 20 && Math.sign(speed) === Math.sign(s.dx));
+    if (ok && enough && s.canMove && P.peek(s.dir)) {
+      if (s.dir > 0) P.next();
+      else P.prev(true);
+    }
+    const from = disc.style.transform;
+    disc.style.transform = '';
+    if (from && !seating && !reduce.matches && disc.animate) disc.animate([{ transform: from }, { transform: 'none' }], { duration: 280, easing: 'cubic-bezier(.2,.8,.2,1)' });
+    slide = null;
+  }
+  // No documento: sem ter arrastado, o mouse pode soltar o botão fora da capa.
+  document.addEventListener('pointerup', (e) => slideEnd(e, true));
+  document.addEventListener('pointercancel', (e) => slideEnd(e, false));
+
+  /* ---------- posição na música ---------- */
+  let lastAt = -1;
+  let lastSec = -1;
+  let lastDur = -1;
+  let dragging = false;
+  let dragBy = null; // o dedo (ou o mouse) que arrasta: outro que encoste na barra não conta
+  let dragFrac = 0;
+  let dragOf = null; // a música em que o arrasto começou
+  let dragAt = null; // no toque: onde o dedo encostou, enquanto não se sabe se é mesmo um arrasto de lado
+
+  document.addEventListener('visibilitychange', () => {
+    if (seen()) kick();
+    else cd.freeze();
+  });
+  // Compatibilidade: uma faixa removida leva consigo o desenho guardado até a 2.1.
+  V.on('removed', (list) => {
+    V.store.delMany('kv', list.map((t) => 'onda:' + t.id)).catch(() => {});
+  });
+
+  /* ---------- relógio, barra, CD e letra ---------- */
+  const pace = u.pacer((now) => {
+    if (!F.on || UI.cdPage) return;
+    let busy = false;
+    const dur = P.duration();
+    const elapsedTime = P.time();
+    const cur = dragging ? dragFrac * dur : elapsedTime;
+    // Uma só medida para a barra do aparelho e o traço do mini player. Só o desenho é arredondado.
+    const at = Math.round(progress(cur, dur) * 4096);
+    if (at !== lastAt) seek.style.setProperty('--at', String((lastAt = at) / 4096));
+    const sec = Math.floor(cur);
+    if (sec !== lastSec || dur !== lastDur) {
+      lastSec = sec;
+      lastDur = dur;
+      const elapsed = u.fmtTime(cur);
+      clock.textContent = left() && dur ? '-' + u.fmtTime(Math.floor(dur) - sec).padStart(5, '0') : elapsed.padStart(5, '0');
+      face();
+      $('#fx-cur').textContent = elapsed;
+      $('#fx-dur').textContent = u.fmtTime(dur);
+      seek.setAttribute('aria-valuemax', String(Math.round(dur)));
+      seek.setAttribute('aria-valuenow', String(Math.min(Math.round(cur), Math.round(dur))));
+      seek.setAttribute('aria-valuetext', `${u.fmtTime(cur)} de ${u.fmtTime(dur)}`);
+    }
+    const playing = P.isPlaying() || (reading && !seating);
+    deck.classList.toggle('playing', playing);
+    if (painted && !document.hidden && UI.settings.visual === 'tocando' && !F.open && !whole && !reduce.matches) {
+      if (cd.frame(now, playing && !seating, elapsedTime)) busy = true;
+    } else cd.freeze();
+    W.tick(cur); // no meio de um arrasto, a letra mostra o verso daquele ponto
+    // Só o disco girando e o arrasto pedem todos os quadros.
+    if (document.hidden) return;
+    if (busy || dragging) pace.run();
+    else if (playing) pace.later(W.due(100));
+  });
+  const kick = () => F.on && !UI.cdPage && pace.run();
+
+  /* ---------- arrastar, apontar e teclado na barra ---------- */
+  const fracAt = (e) => {
+    const r = seek.getBoundingClientRect();
+    return progress(e.clientX - r.left, r.width);
+  };
+  // A dica: o tempo daquele ponto e, com letra sincronizada, o verso cantado ali.
+  function showTip(frac) {
+    const dur = P.duration();
+    if (!P.current || !dur) return (tip.hidden = true);
+    seek.style.setProperty('--point', String(frac));
+    tip.hidden = false;
+    tip.textContent = u.fmtTime(frac * dur);
+    // O verso daquele ponto. No meio de um arrasto, a letra que está na tela já o mostra.
+    const i = W.id === P.current && !(dragging && lyrOn) ? W.at(frac * dur) : -1;
+    tip.dataset.line = i >= 0 ? W.lines[i].s : '';
+    const half = tip.offsetWidth / 2;
+    tip.style.left = u.clamp(frac * seek.clientWidth, half, Math.max(half, seek.clientWidth - half)) + 'px';
+  }
+  seek.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || dragging || !P.current || !P.duration()) return;
+    e.preventDefault();
+    seek.focus({ preventScroll: true });
+    try {
+      seek.setPointerCapture(e.pointerId);
+    } catch {}
+    dragging = true;
+    dragBy = e.pointerId;
+    dragOf = P.current;
+    dragAt = e.pointerType === 'touch' ? { x: e.clientX, y: e.clientY } : null;
+    dragFrac = fracAt(e);
+    showTip(dragFrac);
+    kick();
+  });
+  seek.addEventListener('pointermove', (e) => {
+    if (dragging && e.pointerId !== dragBy) return;
+    if (dragging && dragAt) {
+      const dx = Math.abs(e.clientX - dragAt.x);
+      const dy = Math.abs(e.clientY - dragAt.y);
+      if (dy > 24 && dy > 2 * dx) return endDrag(false); // deslizou para cima ou para baixo: não era para mexer na música
+      if (dx > 12) dragAt = null;
+    }
+    const f = fracAt(e);
+    if (dragging) dragFrac = f;
+    if (dragging || e.pointerType === 'mouse') showTip(f);
+  });
+  const endDrag = (commit) => {
+    if (!dragging) return;
+    dragging = false;
+    // A música acabou no meio do arrasto: o ponto escolhido era da anterior, e não da que entrou.
+    if (commit && dragOf === P.current) P.seek(dragFrac * P.duration());
+    tip.hidden = true;
+    kick();
+  };
+  seek.addEventListener('pointerup', (e) => e.pointerId === dragBy && endDrag(true));
+  seek.addEventListener('pointercancel', (e) => e.pointerId === dragBy && endDrag(false));
+  seek.addEventListener('lostpointercapture', (e) => e.pointerId === dragBy && endDrag(true));
+  seek.addEventListener('pointerleave', () => {
+    if (!dragging) tip.hidden = true;
+  });
+  seek.addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || !P.current) return; // com Shift: o volume e as faixas (app.js)
+    const dur = P.duration();
+    const d = { ArrowLeft: -5, ArrowDown: -5, ArrowRight: 5, ArrowUp: 5, PageDown: -30, PageUp: 30 }[e.key];
+    let to = null;
+    if (d) to = P.time() + d;
+    else if (e.key === 'Home') to = 0;
+    else if (e.key === 'End' && dur) to = dur - 0.5;
+    if (to == null) return;
+    e.preventDefault();
+    tip.hidden = true;
+    P.seek(u.clamp(to, 0, dur || 0));
+    kick();
+  });
+  reduce.addEventListener('change', () => {
+    kick();
+  });
+  /* ---------- letra (verso.js) ---------- */
+  // Só o verso atual, embaixo do título ou no mini player. Tocar nele abre a letra inteira no lugar do disco.
+  const tight = matchMedia('(max-width: 759px), (max-height: 560px) and (orientation: landscape)');
+  let lyrOn = true;
+  let whole = false;
+  let offWhole = null;
+  const all = $('#fx-all');
+  W.rolo(all, { on: () => F.on && !UI.cdPage && !F.open && whole, lit: () => tight.matches || !UI.FINE || !!document.fullscreenElement });
+  W.legenda($('#fx-lyr'), { text: () => true, on: () => F.on && !UI.cdPage && !whole && lyrOn && !mini() && !P.over });
+  const caption = W.legenda($('#fx-verso'), { on: () => F.on && !UI.cdPage && !whole && lyrOn && mini() && !fx.classList.contains('reading') });
+  // Em Letras só o papel mostra os versos. O mini player fica compacto enquanto se folheia o encarte.
+  F.reading = on => {
+    if (fx.classList.contains('reading') === on) return;
+    fx.classList.toggle('reading', on);
+    caption.paint();
+  };
+  // No toque a barra de dois pixels só informa o progresso. Em Tocando, volta a aceitar arrasto e teclas.
+  const touch = matchMedia('(hover: none)');
+  function seekRole() {
+    const passive = touch.matches && mini();
+    seek.tabIndex = passive ? -1 : 0;
+    seek.setAttribute('role', passive ? 'progressbar' : 'slider');
+  }
+  touch.addEventListener('change', seekRole);
+  function paintLyr() {
+    const has = W.has();
+    const open = F.on && has && whole;
+    const show = has && lyrOn && !open;
+    all.hidden = F.open || !open;
+    // Voltar (Android) fecha a letra só enquanto ela está à vista (a próxima música pode não ter letra).
+    if (open && !offWhole) offWhole = UI.onBack(() => setWhole(false));
+    else if (!open && offWhole) offWhole = void offWhole();
+    fx.classList.toggle('with-lyr', show);
+    fx.classList.toggle('lyr-all', open);
+    F.encarte?.show(F.on && UI.settings.visual === 'encarte' && !F.open && !open);
+    seekRole();
+    // Sem letra, no lugar dela fica o que dá para fazer: procurar por ela, escolher um CD ou trazer as primeiras músicas.
+    const t = current();
+    const say = P.over ? 'O CD terminou. ' : t ? !has && V.letras.stateOf(t) && V.letras.whyNot(t) : L.tracks.size ? 'Escolher um CD' : 'Adicionar músicas';
+    none.hidden = !say;
+    if (none.firstChild?.data !== say) none.textContent = say || '';
+    if (P.over && !none.lastElementChild) none.insertAdjacentHTML('beforeend', '<b>Tocar de novo</b>');
+    none.classList.toggle('over', P.over);
+    none.classList.toggle('btn', !t);
+    none.classList.toggle('primary', !t);
+    if (t || L.tracks.size) delete none.dataset.act;
+    else none.dataset.act = 'add-menu';
+    W.paint();
+  }
+  none.addEventListener('click', () => {
+    if (P.over) P.play(), refocus('#fx-play');
+    else if (P.current) V.letras.ask(P.current);
+    else if (!none.dataset.act) F.visual('encarte');
+  });
+  // Abre ou fecha a letra inteira.
+  function setWhole(on) {
+    on = !!on;
+    if (whole === on) return;
+    if (on) F.skip();
+    if (on && F.open) F.rio.rise(false);
+    whole = on;
+    stir();
+    // Da Coleção, quem abre a letra é o mini player, e é para ele que ela volta.
+    if (mini() || UI.settings.visual === 'encarte' || !X.begin()) flip(paintLyr);
+    else sing(on);
+    kick();
+  }
+  // O verso cantado sobe para o lugar dele na letra, e os outros aparecem em volta. Fechar é o mesmo caminho: ele desce para
+  // baixo do nome. Quem anda é uma cópia, por cima das duas telas: na letra inteira, as pontas da caixa apagam o texto.
+  function sing(on) {
+    const text = (el) => {
+      if (!el) return null;
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      return range.getBoundingClientRect();
+    };
+    const verse = () => $('#fx-lyr:not([hidden]) .v-now', fx);
+    const line = () => {
+      const el = $('.ln.on', all);
+      const [r, box] = [el?.getBoundingClientRect(), all.getBoundingClientRect()];
+      return r && r.top >= box.top - 4 && r.bottom <= box.bottom + 4 ? el : null; // a pessoa pode ter rolado para longe dele
+    };
+    const from = on ? verse() : line();
+    const a = text(from);
+    const old = on && X.at(X.disc(), deck.getBoundingClientRect());
+    const size = from && parseFloat(getComputedStyle(from).fontSize);
+    // O texto que a tela de antes mostrava: ao fechar, a linha dele deixa de existir.
+    flip(paintLyr, [seek, ctl]);
+    const to = on ? line() : verse();
+    const b = text(to);
+    if (on) {
+      X.prop(old, fx);
+      X.move(old, [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'scale(.96)' }], 190);
+      const box = all.getBoundingClientRect();
+      const near = [...(all.firstElementChild?.children || [])].filter((el) => el !== to && el.getBoundingClientRect().bottom > box.top && el.getBoundingClientRect().top < box.bottom);
+      // Os de baixo esperam o verso passar por eles.
+      const past = near.filter((el) => to && el.offsetTop < to.offsetTop);
+      near.forEach((el, i) => X.move(el, [{ opacity: 0, transform: 'translateY(10px)' }, {}], 260, { delay: past.includes(el) ? 100 + 22 * i : 210 + 26 * Math.min(i - past.length, 10), fill: 'backwards' }));
+    } else X.fade(deck, 260, { delay: 110 });
+    for (const el of fx.querySelectorAll('.fx-title, .fx-sub, .fx-by')) X.fade(el, 220, { delay: 130 });
+    if (a?.width && b?.width) {
+      const css = getComputedStyle(to);
+      const it = document.createElement('div');
+      it.className = 'fx-flying';
+      it.textContent = to.textContent;
+      for (const k of ['font', 'letterSpacing', 'textAlign', 'textWrap', 'whiteSpace']) it.style[k] = css[k];
+      it.style.color = getComputedStyle(fx).color;
+      X.prop(X.at(it, { left: b.left, top: b.top, width: Math.ceil(b.width) + 1, height: b.height }), fx);
+      const k = size / parseFloat(css.fontSize);
+      X.move(it, [{ transform: `translate(${a.left + a.width / 2 - b.left - b.width / 2}px,${a.top + a.height / 2 - b.top - b.height / 2}px) scale(${k})` }, { transform: 'none' }], 420, { curve: X.EVEN });
+      X.move(to, [{ opacity: 0 }, { opacity: 0 }], 420);
+    } else if (to) X.fade(to, 240, { delay: 120 });
+    X.end();
+  }
+  tight.addEventListener('change', () => F.on && paintLyr());
+  // O verso também é um botão: abre a letra inteira. Pelo teclado, o foco vai para a seta que a fecha.
+  const toLyr = (e) => {
+    F.rio.rise(false);
+    setWhole(true);
+    if (!e.detail) refocus('#fx-back');
+  };
+  $('#fx-lyr').addEventListener('click', toLyr);
+  $('#fx-verso').addEventListener('click', toLyr);
+
+  /* ---------- só a música: sem ninguém mexer, os controles saem de cena ---------- */
+  // Tocando, depois de um tempo parado, ficam o disco, o título, a letra e a barra (no toque, também tocar,
+  // anterior e próxima). Mexer o mouse, tocar na tela ou usar uma tecla traz tudo de volta. No toque, usar o
+  // que continua à vista (os três botões, a barra, arrastar a capa) não traz: dá para ficar assim ouvindo.
+  const REST = UI.FINE ? 5000 : 10000;
+  let restT = 0;
+  let wasIdle = false; // como estava antes do toque de agora (o próprio toque já traz os controles)
+  let at = null;
+  const busy = () => dragging || !!slide || mini() || document.hidden || !!document.querySelector('.menu, .scrim');
+  function arm() {
+    clearTimeout(restT);
+    if (F.on && !UI.cdPage && P.isPlaying() && !folio()) restT = setTimeout(rest, REST);
+  }
+  function rest(asked) {
+    clearTimeout(restT);
+    if (!F.on || !P.current || (asked !== true && !P.isPlaying())) return; // sem música, não há o que deixar na tela
+    if (busy()) return arm();
+    tip.hidden = true;
+    fx.classList.add('idle');
+    kick();
+  }
+  function stir() {
+    wasIdle = fx.classList.contains('idle');
+    fx.classList.remove('idle');
+    if (wasIdle) {
+      kick();
+    }
+    arm();
+  }
+  for (const n of ['keydown', 'wheel']) document.addEventListener(n, () => F.on && stir(), { capture: true, passive: true });
+  const resting = (e) => F.on && e.pointerType !== 'mouse' && fx.classList.contains('idle');
+  document.addEventListener('pointerdown', (e) => (resting(e) ? (wasIdle = true) : F.on && stir()), { capture: true, passive: true });
+  // Os controles só voltam depois do clique do mesmo toque: antes, ele cairia no que acabou de aparecer
+  // debaixo do dedo (um botão invisível até ali agiria). E se o clique atrasar, não vale.
+  for (const n of ['pointerup', 'pointercancel'])
+    document.addEventListener(n, (e) => resting(e) && !(slide && slide.on) && !e.target.closest('.fx-main, .fx-seek') && setTimeout(() => F.on && stir(), 60), { capture: true, passive: true });
+  fx.addEventListener(
+    'click',
+    (e) => {
+      if (!wasIdle || !e.detail || e.pointerType === 'mouse' || !e.target.closest('.fx-top, .fx-save, .fx-loud, #fx-visor, #fx-none, #fx-eq, #fx-shuffle, #fx-repeat')) return;
+      e.preventDefault();
+      e.stopPropagation();
+    },
+    true
+  );
+  document.addEventListener(
+    'pointermove',
+    (e) => {
+      if (!F.on || e.pointerType !== 'mouse') return;
+      if (at && Math.abs(e.clientX - at.x) + Math.abs(e.clientY - at.y) < 6) return; // só um tremor
+      at = { x: e.clientX, y: e.clientY };
+      stir();
+    },
+    { capture: true, passive: true }
+  );
+
+  /* ---------- mudanças grandes de disposição ---------- */
+  // A lista que abre, a letra inteira, o mini player que vira o aparelho: cada parte desliza de onde estava para onde
+  // ficou. Mede antes, muda, mede depois e anima só a diferença, com transform (nada se rearranja a cada quadro).
+  // Entre o mini player e Tocando, quem anda é o disco (passagens.js).
+  function flip(change, parts = [deck, $('.fx-type', fx), seek, ctl, cards]) {
+    const small = mini();
+    const was = parts.map((el) => el.getBoundingClientRect());
+    const scene = parts[0] === deck && !!painted && F.on && X.begin();
+    const cdAt = scene && disc.getBoundingClientRect();
+    const old = scene && !small && !whole && X.disc();
+    change();
+    if (!F.on || reduce.matches || !fx.animate) return;
+    if (scene && small !== mini()) {
+      if (small && !whole) return X.grow(was[0]);
+      if (old && cdAt.width) return X.shrink(cdAt, old);
+    }
+    // Um movimento ainda no meio (abrir e fechar rápido) falsearia a medida do lugar novo.
+    for (const el of parts) for (const a of el.getAnimations()) if (a.id === 'flip') a.cancel();
+    parts.forEach((el, i) => {
+      const a = was[i];
+      const b = el.getBoundingClientRect();
+      if (!b.width || !b.height) return;
+      const opt = { id: 'flip', duration: 440, easing: 'cubic-bezier(.2,.8,.2,1)' };
+      // Entre o mini player e Tocando, a barra e os controles são outros: aparecem no lugar novo.
+      const other = (el === ctl || el === seek) && small !== mini();
+      if (!a.width || !a.height || other) return void el.animate([{ opacity: 0 }, { opacity: 1 }], opt);
+      const k = el === deck ? a.width / b.width : 1;
+      const dx = a.left - b.left;
+      const dy = a.top - b.top;
+      if (Math.abs(dx) + Math.abs(dy) < 1 && Math.abs(k - 1) < 0.01) return;
+      el.animate([{ transform: `translate(${dx}px, ${dy}px) scale(${k})`, transformOrigin: '0 0' }, { transform: 'none', transformOrigin: '0 0' }], opt);
+    });
+  }
+
+  /* ---------- tela inteira de verdade (só no computador) ---------- */
+  const canFull = UI.FINE && document.fullscreenEnabled;
+  let mine = false; // foi o Modo CD que pôs em tela inteira: ao sair dele, volta ao normal
+  F.screen = () => {
+    if (!canFull) return;
+    if (document.fullscreenElement) return void document.exitFullscreen().catch(() => {});
+    document.documentElement.requestFullscreen({ navigationUI: 'hide' }).then(() => (mine = true), () => {});
+  };
+  document.addEventListener('fullscreenchange', () => {
+    if (!document.fullscreenElement) mine = false;
+  });
+
+  /* ---------- o ⋯ do alto ---------- */
+  // O começo do menu é igual na coleção, na fila, em Tocando e nas páginas compartilhadas.
+  function destinations() {
+    return [
+      ['inicio', 'Início', 'home'], ['busca', 'Gêneros e décadas', 'search'], ['biblioteca', 'Biblioteca', 'library'],
+      ['retrospectiva', 'Retrospectiva', 'stats'], ['equalizador', 'Equalizador', 'eq'], ['ajustes', 'Ajustes', 'sliders'],
+      ['musicas', 'Músicas', 'note'], ['curtidas', 'Curtidas', 'heart'], ['albuns', 'Álbuns', 'album'],
+      ['artistas', 'Artistas', 'artist'], ['playlists', 'Playlists', 'list'],
+    ].map(([v, label, icon]) => ({ label, icon, run: () => UI.go(v, { page: true }) }));
+  }
+  F.menu = (el) => {
+    const t = folio() ? null : current();
+    const mode = [
+      { label: 'Interface Clássica', icon: 'layout', key: UI.FINE ? 'V' : '', run: () => {
+        F.setLayout('classica');
+        UI.toast(UI.mobile.matches ? 'Volte ao Modo CD pelo botão de CD no player.' : 'Volte ao Modo CD pelo botão de CD no player ou pela tecla V.', { key: 'interface' });
+      } },
+      { label: 'Navegar', icon: 'library', sub: destinations },
+      { label: 'Adicionar músicas', icon: 'plus', sub: UI.addItems },
+      ...(UI.cdPage ? [] : V.devices.progressItems()),
+    ];
+    const full = canFull ? [{ label: document.fullscreenElement ? 'Sair da tela inteira' : 'Tela inteira', icon: 'expand', key: 'F', run: F.screen }] : [];
+    if (UI.cdPage) return UI.menu(el, [...mode, ...full], 'Modo CD');
+    if (F.encarte.open) return F.encarte.menu(el, mode, full);
+    if (F.open || !t) {
+      const own = F.rio.items();
+      return UI.menu(el, [...mode, ...(own.length ? ['-', ...own] : []), ...full], own.length ? 'A seguir' : 'Modo CD');
+    }
+    UI.trackMenu(el, t.id, null, 0, {
+      first: [...mode, '-', ...($('#fx-add').offsetParent ? [] : [{ label: 'Adicionar à playlist', icon: 'plus', sub: UI.playlistSub([t.id]) }])],
+      last: [...(W.has() ? [{ label: lyrOn ? 'Esconder a letra' : 'Mostrar a letra', icon: 'mic', run: toggleLyr }] : []), ...full],
+    });
+  };
+  function toggleLyr() {
+    lyrOn = !lyrOn;
+    if (whole) return setWhole(false);
+    flip(paintLyr);
+    kick();
+  }
+
+  /* ---------- abrir, fechar e escolher a interface ---------- */
+  const visible = (el) => el && el.offsetParent !== null && el;
+  F.suspend = () => {
+    F.skip();
+    R.hush();
+    clearTimeout(restT);
+    X.stop();
+    cd.freeze();
+    pace.stop();
+    W.paint();
+  };
+  F.resume = () => {
+    stir();
+    paintLyr();
+    kick();
+    refocus('#fx-menu');
+  };
+  let offShow = null;
+  F.show = (on, o = {}) => {
+    on = !!on;
+    if (UI.cdPage) UI.closeCdPage();
+    if (on === F.on) return;
+    UI.closeMenu();
+    F.on = on;
+    if (on) {
+      if (!$('#np').hidden) UI.closeNp(true);
+      opener = document.activeElement;
+      fx.classList.toggle('instant', !!o.instant);
+      showVisual();
+      fx.hidden = false;
+      $('#app').inert = true;
+      document.documentElement.classList.add('fx-on');
+      // Voltar (Android) sai do Modo CD que a pessoa abriu; quando ele já abre com o app, voltar sai do app.
+      if (!o.instant) offShow = UI.onBack(() => F.show(false));
+      fit();
+      paint({ opening: true }); // se a música mudou na Clássica, já abrir com o disco certo
+      paintLyr();
+      if (!o.instant) refocus('#fx-back', UI.settings.visual === 'encarte' ? '#fx-books' : '#fx-play', '#fx-menu');
+      stir();
+    } else {
+      F.skip();
+      R.hush();
+      X.stop();
+      F.encarte?.clearReturn();
+      F.rio.reset();
+      whole = false;
+      paintLyr();
+      if (offShow) offShow = void offShow();
+      if (mine && document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      clearTimeout(restT);
+      fx.classList.remove('idle');
+      slide = null;
+      disc.style.transform = '';
+      cd.freeze();
+      fx.hidden = true;
+      if ($('#np').hidden) $('#app').inert = false;
+      document.documentElement.classList.remove('fx-on');
+      pace.stop();
+      dragging = false;
+      tip.hidden = true;
+      UI.paintTime();
+      if (P.isPlaying()) UI.startLoop();
+      if (o.restore !== false) {
+        const to = (opener && opener.isConnected && !fx.contains(opener) && visible(opener)) || visible($('#b-play')) || visible($('#b-play-m'));
+        if (to) to.focus({ preventScroll: true });
+      }
+    }
+    // Recarregar a página (F5) volta como estava nesta aba, com o Modo CD aberto ou não (app.js, boot).
+    try {
+      sessionStorage.setItem('trilha:fluxo', on ? '1' : '0');
+    } catch {}
+    paintChoice();
+    V.emit('fluxo', on);
+  };
+  // Escolha explícita (Ajustes, o ⋯ do Modo CD, o botão de CD, a tecla V): guarda para a próxima vez.
+  F.setLayout = (v) => {
+    v = v === 'fluxo' ? 'fluxo' : 'classica';
+    if (UI.settings.layout !== v) {
+      UI.settings.layout = v;
+      if (UI.saveSettings) UI.saveSettings();
+    }
+    F.show(v === 'fluxo');
+    paintChoice();
+  };
+  // Quem estava num controle que saiu da tela continua no que ficou no lugar dele: o primeiro destes que estiver à vista.
+  const refocus = (F.refocus = (...sels) => sels.map((s) => $(s)).find(visible)?.focus({ preventScroll: true }));
+  // A seta do alto e o Esc: fecham só o que está aberto dentro do Modo CD (a letra inteira, "A seguir", um encarte).
+  // false: não havia nada.
+  F.back = () => {
+    if (!offWhole) return F.rio.back() || !!F.encarte?.back();
+    setWhole(false);
+    refocus(mini() ? '#fx-verso' : '#fx-lyr');
+    return true;
+  };
+  back.addEventListener('click', F.back);
+  // Esta cópia parou (copias.js): nada de tela acesa nem relógio correndo.
+  F.sleep = () => {
+    clearTimeout(restT);
+    W.awake();
+  };
+  // Para o rio.js.
+  Object.assign(F, { flip, stir, setWhole, paintLyr });
+  Object.defineProperty(F, 'whole', { get: () => whole });
+  // Para os testes: o que está na tela agora.
+  F.state = () => ({ on: F.on, visual: UI.settings.visual, lyrics: fx.classList.contains('with-lyr'), whole: fx.classList.contains('lyr-all'), idle: fx.classList.contains('idle'), awake: W.lit, ...F.rio.state() });
+  // Os dois botões de "Interface" em Ajustes.
+  function paintChoice() {
+    for (const b of document.querySelectorAll('.lays [data-act="layout"]')) b.setAttribute('aria-pressed', String(b.dataset.val === (UI.settings.layout || 'classica')));
+  }
+  // O teclado do celular cobre a parte de baixo sem mudar o tamanho da página: o Modo CD encolhe para o que
+  // sobra à vista. Com zoom de pinça, não: a parte visível encolhe por outro motivo.
+  function fit() {
+    const vv = window.visualViewport;
+    if (vv && F.on) fx.style.height = vv.scale > 1.02 || vv.height > innerHeight - 90 ? '' : vv.height + 'px';
+  }
+  if (window.visualViewport) visualViewport.addEventListener('resize', fit);
+
+  /* ---------- eventos ---------- */
+  V.on('track', () => F.on && paint());
+  let quietT = 0;
+  V.on('state', () => {
+    // A leitura acabou: o visor volta à faixa. O disco só para se a música não vier.
+    if (reading && !P.waiting) {
+      hush();
+      reading = P.loading && P.isOn();
+    }
+    finish();
+    kick();
+    clearTimeout(quietT);
+    if (!F.on) return;
+    // Entre uma música e outra há um instante sem tocar (maior, se o arquivo demora a abrir): só uma pausa
+    // de verdade traz os controles.
+    if (P.isPlaying()) fx.classList.contains('idle') || arm();
+    else quietT = setTimeout(() => F.on && !P.isPlaying() && !P.loading && stir(), 900);
+  });
+  V.on('time', kick);
+  V.on('library', () => F.on && (paint(), paintLyr()));
+  V.on('art', () => F.on && paint());
+  V.on('playlists', () => { if (F.on && P.ctx?.src?.type === 'playlist') paint(); });
+  V.on('letra', () => F.on && (paintLyr(), kick()));
+  V.on('lyrics', (id) => F.on && id === painted && paintLyr()); // a busca na internet começou ou acabou
+  V.on('view', paintChoice);
+})();
