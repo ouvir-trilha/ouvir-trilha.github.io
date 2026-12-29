@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Trilha</title>
-<meta name="versao" content="2.3">
+<meta name="versao" content="2.4">
 <link rel="canonical" href="https://ouvir-trilha.github.io/app/">
 <meta name="edicao" content="amigos">
 <meta name="description" content="Um player para as músicas que você tem em arquivo. Funciona no celular e no computador, de graça, sem conta e sem anúncio.">
@@ -198,7 +198,9 @@
 <!-- Modo CD: a interface alternativa, em tela cheia por cima da Clássica. Coleção (js/encarte.js), Tocando (js/fluxo.js)
      e "A seguir" (js/rio.js) têm o mesmo esqueleto: uma fileira em cima, o conteúdo e, fora de Tocando, o mini player. -->
 <section class="fx" id="fx" aria-label="Modo CD" hidden>
-  <div class="fx-field" aria-hidden="true"><i></i><i></i><i></i></div>
+  <div class="fx-field" aria-hidden="true"><b><i></i><i></i><i></i></b><b><i></i><i></i><i></i></b></div>
+  <div class="fx-glow" aria-hidden="true"><i></i><i></i></div>
+  <div class="fx-slab" aria-hidden="true"></div>
   <header class="fx-top">
     <button class="ib" id="fx-back" type="button" aria-label="Voltar" title="Voltar (Esc)"><i data-ic="left"></i></button>
     <div class="fx-tabs" id="fx-places" role="group" aria-label="Modo CD">
@@ -233,8 +235,8 @@
           <canvas class="cd-arc" width="384" height="384"></canvas>
           <div class="cd-ink"></div>
         </div>
+        <div class="cd-light"><i></i><i></i></div>
       </div>
-      <span class="cover ph" id="fx-art"></span>
       <button type="button" class="cd-now" aria-label="Abrir Tocando" title="Abrir Tocando"></button>
       <button type="button" class="cd-display" id="fx-visor">
         <span id="fx-track-number" hidden></span>
