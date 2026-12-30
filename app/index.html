@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Trilha</title>
-<meta name="versao" content="2.5.1">
+<meta name="versao" content="2.7">
 <link rel="canonical" href="https://ouvir-trilha.github.io/app/">
 <meta name="edicao" content="amigos">
 <meta name="description" content="Um player para as músicas que você tem em arquivo. Funciona no celular e no computador, de graça, sem conta e sem anúncio.">
@@ -237,11 +237,16 @@
         </div>
         <div class="cd-light"><i></i><i></i></div>
       </div>
+      <div class="cd-glass" aria-hidden="true"><i></i></div>
       <button type="button" class="cd-now" aria-label="Abrir Tocando" title="Abrir Tocando"></button>
       <button type="button" class="cd-display" id="fx-visor">
-        <span id="fx-track-number" hidden></span>
-        <span class="cd-clock">00:00</span>
-        <span class="cd-say" id="fx-say" aria-hidden="true"></span>
+        <span id="fx-track-number" class="sr" hidden></span>
+        <span class="cd-clock sr">00:00</span>
+        <span class="cd-readout" aria-hidden="true">
+          <span class="cd-index"><span id="cd-what">Faixa</span><span class="cd-seg" id="cd-digits"></span></span>
+          <span class="cd-time"><span id="cd-mode"></span><span class="cd-seg" id="cd-dial"></span></span>
+        </span>
+        <span id="cd-matrix" aria-hidden="true"></span>
       </button>
     </div>
     <div class="fx-type">

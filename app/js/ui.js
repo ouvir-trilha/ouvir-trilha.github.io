@@ -227,7 +227,7 @@
       case 'liked':
         return { ids: likedIds(), src: { type, id: 'liked', name: 'Curtidas' } };
       case 'mix':
-        return { ids: L.dailyMix(), src: { type, id: 'mix', name: 'Mix do dia' } };
+        return { ids: (UI.route?.v === 'mix' && [...UI.lists].find((l) => l.o.src?.type === 'mix')?.ids) || L.dailyMix(), src: { type, id: 'mix', name: 'Mix do dia' } };
       case 'genre': {
         const g = L.genres.get(id);
         return g && { ids: L.sorted(g.tracks, 'artist'), src: { type, id, name: g.name } };
@@ -1216,21 +1216,18 @@ ${this.o.album ? `<div class="al">${t.album ? `<a data-go="album" data-id="${L.a
     return p;
   }
   // Devolve à playlist o que saiu, no lugar de antes, sem perder o que mudou nela desde então.
-  function putBack(pid, before, gone) {
-    const p = L.playlists.get(pid);
-    if (!p) return;
-    const now = new Set(p.ids);
-    const was = new Set(before);
-    L.setPlaylistIds(pid, [...before.filter((id) => now.has(id) || gone.has(id)), ...p.ids.filter((id) => !was.has(id))]);
+  function undoList(pid, before, after) {
+    if (!L.undoPlaylist(pid, before, after)) toast('A playlist mudou. Mantive a ordem atual.');
   }
   function removeMany(pid, ids) {
     const p = L.playlists.get(pid);
     if (!p) return;
     const before = p.ids.slice();
     const gone = new Set(ids);
-    L.setPlaylistIds(pid, before.filter((id) => !gone.has(id)));
+    const after = before.filter((id) => !gone.has(id));
+    L.setPlaylistIds(pid, after, true);
     const n = before.length - p.ids.length;
-    toast(`${n > 1 ? u.plural(n, 'música removida', 'músicas removidas') : 'Removida'} de “${p.name}”`, { key: 'playlist', action: 'Desfazer', run: () => putBack(pid, before, gone) });
+    toast(`${n > 1 ? u.plural(n, 'música removida', 'músicas removidas') : 'Removida'} de “${p.name}”`, { key: 'playlist', action: 'Desfazer', run: () => undoList(pid, before, after) });
   }
   const removeFromPlaylist = (pid, it) => removeMany(pid, [it.id]);
   // Arruma a playlist de uma vez (não é um filtro de exibição): a ordem nova fica guardada, e dá para
@@ -1242,9 +1239,10 @@ ${this.o.album ? `<div class="al">${t.album ? `<a data-go="album" data-id="${L.a
     const before = p.ids.slice();
     const here = L.playlistTracks(p);
     const next = key === 'shuffle' ? u.shuffle(here.slice()) : L.sorted(here, key);
-    L.setPlaylistIds(pid, [...next, ...before.filter((id) => !L.tracks.has(id))]);
+    const after = [...next, ...before.filter((id) => !L.tracks.has(id))];
+    L.setPlaylistIds(pid, after, true);
     const o = ORDERS.find((x) => x[0] === key);
-    toast(o ? `“${p.name}” em ordem ${o[2]}` : `“${p.name}” embaralhada`, { key: 'playlist', action: 'Desfazer', run: () => putBack(pid, before, new Set()) });
+    toast(o ? `“${p.name}” em ordem ${o[2]}` : `“${p.name}” embaralhada`, { key: 'playlist', action: 'Desfazer', run: () => undoList(pid, before, after) });
   }
   function duplicatePlaylist(pid) {
     const p = L.playlists.get(pid);
@@ -1707,6 +1705,65 @@ ${this.o.album ? `<div class="al">${t.album ? `<a data-go="album" data-id="${L.a
     });
   }
   for (const el of [$('#vol'), $('#np-vol'), $('#fx-vol')]) if (el) el.addEventListener('input', () => P.setVolume(el.value / 100));
+
+  // Na barra do celular, um arrasto horizontal muda a música. Um toque curto
+  // continua abrindo a capa ou a letra. Os controles têm os próprios gestos.
+  const miniBar = $('#bar');
+  let swipe = null, suppress = 0;
+  const motion = matchMedia('(prefers-reduced-motion: reduce)');
+  const pieces = [$('.bar-art', miniBar), $('.bar-meta', miniBar)];
+  function endSwipe(e, cancel = false) {
+    if (!swipe || (e && e.pointerId !== swipe.id)) return;
+    const s = swipe;
+    swipe = null;
+    miniBar.classList.remove('swiping');
+    if (!s.drag) return;
+    suppress = performance.now() + 450;
+    const dx = e ? e.clientX - s.x : 0;
+    const go = !cancel && s.track === P.current && UI.mobile.matches && Math.abs(dx) >= Math.min(64, innerWidth * .14);
+    const direction = Math.sign(dx);
+    for (const piece of pieces) {
+      piece.style.translate = '';
+      if (!motion.matches && piece.animate) piece.animate([
+        { translate: (go ? -direction * 32 : s.offset) + 'px', opacity: go ? .3 : 1 },
+        { translate: '0px', opacity: 1 }
+      ], { duration: 180, easing: 'ease-out' });
+    }
+    if (go) direction < 0 ? P.next() : P.prev(true);
+  }
+  miniBar.addEventListener('pointerdown', e => {
+    suppress = 0;
+    if (!e.isPrimary) return endSwipe(null, true);
+    if (!UI.mobile.matches || e.pointerType === 'mouse' || !P.current || e.target.closest('.ib, .play, .cd-mobile, input')) return;
+    swipe = { id: e.pointerId, x: e.clientX, y: e.clientY, track: P.current, offset: 0 };
+  });
+  miniBar.addEventListener('pointermove', e => {
+    if (!swipe || e.pointerId !== swipe.id) return;
+    const dx = e.clientX - swipe.x, dy = e.clientY - swipe.y;
+    if (!swipe.drag) {
+      if (Math.max(Math.abs(dx), Math.abs(dy)) < 9) return;
+      if (Math.abs(dx) < 1.3 * Math.abs(dy)) return void (swipe = null);
+      swipe.drag = true;
+      miniBar.setPointerCapture(e.pointerId);
+      miniBar.classList.add('swiping');
+    }
+    swipe.offset = u.clamp(dx * .44, -55, 55);
+    if (!motion.matches) for (const piece of pieces) piece.style.translate = swipe.offset + 'px';
+  });
+  miniBar.addEventListener('pointerup', e => endSwipe(e));
+  miniBar.addEventListener('pointercancel', e => endSwipe(e, true));
+  miniBar.addEventListener('lostpointercapture', e => {
+    // A captura inicial de um toque passa da capa ou do título para a barra.
+    if (e.target === miniBar) endSwipe(e, true);
+  });
+  window.addEventListener('blur', () => endSwipe(null, true));
+  miniBar.addEventListener('click', e => {
+    if (e.detail && performance.now() < suppress) {
+      e.preventDefault();
+      e.stopPropagation();
+      suppress = 0;
+    }
+  }, true);
 
   let painted = null; // a música desenhada na barra
   function paintTrack(t) {
@@ -2313,10 +2370,12 @@ ${this.o.album ? `<div class="al">${t.album ? `<a data-go="album" data-id="${L.a
   V.on('like', (id) => {
     if (id === P.current) paintLike();
     if (UI.route && UI.route.v === 'curtidas') return refreshSoon();
+    if (UI.route?.v === 'inicio' && !!$('.starts [data-go="curtidas"]') !== [...L.tracks.values()].some((t) => t.liked)) return refreshSoon();
     for (const l of UI.lists) if ([...l.rows.values()].some((r) => r.dataset.id === id)) l.refresh();
   });
   V.on('playlists', () => {
     paintSidePlaylists();
+    if (UI.route?.v === 'busca') return results();
     if (UI.route && ['playlists', 'playlist', 'inicio', 'biblioteca'].includes(UI.route.v)) refreshSoon();
   });
   V.on('library', () => {
